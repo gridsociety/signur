@@ -41,6 +41,7 @@ let activeJobId = null;
 let jobPollTimer = null;
 let eventSocket = null;
 let reconnectTimer = null;
+let eventReconnectAttempts = 0;
 let realtimeFingerprint = "";
 let discoveredLocalCertificates = [];
 let adminProxies = [];
@@ -1825,12 +1826,17 @@ function handleRealtimeSnapshot(snapshot) {
 function connectEvents() {
   clearTimeout(reconnectTimer);
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  let opened = false;
   eventSocket = new WebSocket(`${protocol}//${window.location.host}/api/v1/events`);
+  eventSocket.addEventListener("open", () => {
+    opened = true;
+    eventReconnectAttempts = 0;
+  });
   eventSocket.addEventListener("message", (event) => {
     const payload = JSON.parse(event.data);
     if (payload.type === "snapshot") handleRealtimeSnapshot(payload);
   });
-  eventSocket.addEventListener("close", (event) => {
+  eventSocket.addEventListener("close", async (event) => {
     eventSocket = null;
     // The server closed the door: knocking every three seconds would only hide
     // the reason. A session that ended elsewhere sends the reader back to the
@@ -1843,7 +1849,32 @@ function connectEvents() {
       showNotice("Il collegamento in tempo reale è stato interrotto. Ricarica la pagina.", "error");
       return;
     }
-    reconnectTimer = setTimeout(connectEvents, 3000);
+    // Browsers report HTTP handshake rejections (such as an expired forward-auth
+    // session returning 302/401) as abnormal closure 1006 rather than 4401.
+    // Probe the session once before scheduling a reconnect so expired tabs stop.
+    if (!opened) {
+      try {
+        const probe = await fetch("/api/v1/me", { redirect: "manual", cache: "no-store" });
+        if (
+          probe.type === "opaqueredirect" ||
+          probe.status === 401 ||
+          probe.status === 403 ||
+          (probe.status >= 300 && probe.status < 400)
+        ) {
+          if (authMode === "local") {
+            showLogin("La sessione non è più valida. Entra di nuovo.");
+          } else {
+            showNotice("La sessione non è più valida. Ricarica la pagina.", "error");
+          }
+          return;
+        }
+      } catch {
+        // Network error or server restart: fall through to backed-off retry.
+      }
+    }
+    const delay = Math.min(3000 * 2 ** eventReconnectAttempts, 60000);
+    eventReconnectAttempts = Math.min(eventReconnectAttempts + 1, 5);
+    reconnectTimer = setTimeout(connectEvents, delay);
   });
   eventSocket.addEventListener("error", () => eventSocket?.close());
 }
